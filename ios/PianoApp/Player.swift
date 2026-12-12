@@ -51,7 +51,7 @@ final class Player: NSObject, ObservableObject {
     /// Remote URL of the download currently in flight (nil if none).
     private var prefetchingURL: URL?
     /// 0...1 download progress of the next-song prefetch, nil when no
-    /// prefetch is in flight. Drives the Next-button liquid fill
+    /// prefetch is in flight. Drives the Next-button progress ring
     /// (issue #75); published at ~5 updates/s from the download delegate.
     @Published private(set) var prefetchProgress: Double?
     /// Uptime of the last progress publish (throttle, issue #75).
@@ -64,7 +64,7 @@ final class Player: NSObject, ObservableObject {
     /// Session for the prefetch download. Ephemeral: nothing should be
     /// cached on disk beyond the single song file itself. Delegate-style
     /// (issue #75): the didWriteData callbacks drive the Next-button
-    /// liquid fill. All delegate callbacks run on the main queue, so the
+    /// progress ring. All delegate callbacks run on the main queue, so the
     /// published progress needs no extra hop. URLSession retains its
     /// delegate — fine here, AppModel owns exactly one Player for the
     /// whole app lifetime.
@@ -112,8 +112,8 @@ final class Player: NSObject, ObservableObject {
         // leftovers from a previous launch.
         try? FileManager.default.removeItem(at: prefetchDir)
         // Issue #75 screenshot hook: launching the app with
-        // `--demoPrefetchProgress 0.47` renders the Next tile's liquid
-        // fill at a fixed level with no real download in flight — used
+        // `--demoPrefetchProgress 0.47` renders the Next tile's progress
+        // ring at a fixed level with no real download in flight — used
         // for simulator evidence without a Pandora login.
         if let raw = UserDefaults.standard.object(
                 forKey: "demoPrefetchProgress"),
@@ -245,7 +245,7 @@ final class Player: NSObject, ObservableObject {
                                                 withIntermediateDirectories: true)
         prefetchingURL = url
         lastProgressPublish = 0
-        prefetchProgress = 0   // issue #75: the fill renders at 0% up front
+        prefetchProgress = 0   // issue #75: the track renders at 0% up front
         let task = prefetchSession.downloadTask(with: url)
         prefetchTask = task
         task.resume()
@@ -279,8 +279,8 @@ final class Player: NSObject, ObservableObject {
     }
 
     /// Drop the current prefetch (if any): cancel an in-flight download
-    /// and delete the downloaded file. Also hides the Next-button liquid
-    /// fill (issue #75) — the overlay only exists while a download runs.
+    /// and delete the downloaded file. Also hides the Next-button progress
+    /// ring (issue #75) — the overlay only exists while a download runs.
     func cancelPrefetch() {
         prefetchTask?.cancel()
         prefetchTask = nil
@@ -305,7 +305,7 @@ final class Player: NSObject, ObservableObject {
 
     // MARK: Prefetch download delegate (issue #75)
     //
-    // Byte progress for the Next-button liquid fill: URLSession calls
+    // Byte progress for the Next-button progress ring: URLSession calls
     // these on the main queue (the session's delegateQueue), so the
     // published property needs no extra dispatch. A callback from a
     // superseded/cancelled task fails its URL check and is ignored,

@@ -1720,7 +1720,7 @@ struct ContentView: View {
                     .disabled(model.isWorking)
                 } else {
                     // Issue #75: the Next tile shows live next-song
-                    // prefetch progress (liquid fill + percent badge).
+                    // prefetch progress (border stroke + percent badge).
                     // The overlay never moves the glyph or the label.
                     let progress = c.id == "next"
                         ? model.player.prefetchProgress : nil
@@ -1877,29 +1877,21 @@ struct AddMusicSheet: View {
 private struct GridButtonStyle: ButtonStyle {
     let role: Control.Role
     /// Next-song prefetch progress (issue #75): when non-nil the tile's
-    /// fill carries the liquid level behind the label. Nil = plain tile.
+    /// border carries the progress stroke over its gray track.
+    /// Nil = plain tile.
     var downloadProgress: Double? = nil
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(foreground)
-            .background {
-                // ZStack order = tile fill → liquid → (label above) →
-                // border. Attaching the liquid as a second `.background`
-                // would paint it *behind* the opaque tile fill (issue #75
-                // mockup gotcha C), so it rides inside this ZStack.
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12).fill(background)
-                    if let p = downloadProgress {
-                        LiquidProgressFill(level: p)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-                }
-            }
-            .overlay(
+            .background(background, in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
                 RoundedRectangle(cornerRadius: 12)
                     .strokeBorder(border, lineWidth: 1)
-            )
+                if let p = downloadProgress {
+                    BorderProgressRing(level: p)
+                }
+            }
             .opacity(configuration.isPressed ? 0.6 : 1.0)
             .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
             .animation(.easeOut(duration: 0.2), value: downloadProgress)
@@ -1933,33 +1925,69 @@ private struct GridButtonStyle: ButtonStyle {
     }
 }
 
-/// Issue #75 option C (liquid fill): a translucent green level rising
-/// from the tile's bottom behind the label, with a solid surface line.
-/// At 0% the line sits on the baseline, so the empty track is visible
-/// the moment a download starts. Overlay only — it never moves or
-/// resizes the glyph or the label.
-private struct LiquidProgressFill: View {
+/// Issue #75 option B (border stroke, the owner's Nov 13 pick): progress
+/// strokes the tile's rounded border clockwise from top-center over a
+/// gray track — the full track is the 0% state, visible the moment a
+/// download starts (per the sim-peri mockups). Overlay only: the glyph
+/// and label never move.
+private struct BorderProgressRing: View {
     var level: Double   // 0...1
+    static let lineWidth: CGFloat = 3
 
     var body: some View {
-        GeometryReader { geo in
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                Rectangle()
-                    .fill(Color.green.opacity(0.25))
-                    // min 2pt: at 0% that band is the bright baseline, so
-                    // the empty track is visible the moment a download
-                    // starts (issue #75 review requirement).
-                    .frame(height: max(geo.size.height
-                        * min(max(level, 0), 1), 2))
-                    .overlay(alignment: .top) {
-                        Rectangle()
-                            .fill(Color.green)
-                            .frame(height: 2)
-                    }
-            }
+        let ring = PeriRoundedRect(cornerRadius: 12)
+            .inset(by: Self.lineWidth / 2 + 0.5)  // stroke inside the tile
+        ZStack {
+            ring.stroke(Color(.separator), lineWidth: Self.lineWidth)
+            ring.trim(from: 0, to: min(max(level, 0), 1))
+                .stroke(Color.green, lineWidth: Self.lineWidth)
         }
         .allowsHitTesting(false)
+    }
+}
+
+/// Rounded-rect path that starts at the TOP CENTER and runs CLOCKWISE
+/// (top → right → bottom → left), so `.trim(from: 0, to: progress)`
+/// advances the border stroke the way the issue #75 mockups show it.
+/// The stock `RoundedRectangle().trim` starts at the bottom-left instead
+/// (mockup gotcha B); the corners are explicit cubics so no arc
+/// direction flags are involved. Insettable so the stroke can sit
+/// inside the tile bounds.
+private struct PeriRoundedRect: InsettableShape {
+    var cornerRadius: CGFloat = 12
+    var insetAmount: CGFloat = 0
+
+    func path(in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        let c = min(max(cornerRadius - insetAmount, 0.5),
+                    min(r.width, r.height) / 2)
+        let k = 0.5522847498 * c   // quarter-circle cubic constant
+        var p = Path()
+        p.move(to: CGPoint(x: r.midX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX - c, y: r.minY))
+        p.addCurve(to: CGPoint(x: r.maxX, y: r.minY + c),
+                control1: CGPoint(x: r.maxX - c + k, y: r.minY),
+                control2: CGPoint(x: r.maxX, y: r.minY + c - k))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - c))
+        p.addCurve(to: CGPoint(x: r.maxX - c, y: r.maxY),
+                control1: CGPoint(x: r.maxX, y: r.maxY - c + k),
+                control2: CGPoint(x: r.maxX - c + k, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.minX + c, y: r.maxY))
+        p.addCurve(to: CGPoint(x: r.minX, y: r.maxY - c),
+                control1: CGPoint(x: r.minX + c - k, y: r.maxY),
+                control2: CGPoint(x: r.minX, y: r.maxY - c + k))
+        p.addLine(to: CGPoint(x: r.minX, y: r.minY + c))
+        p.addCurve(to: CGPoint(x: r.minX + c, y: r.minY),
+                control1: CGPoint(x: r.minX, y: r.minY + c - k),
+                control2: CGPoint(x: r.minX + c - k, y: r.minY))
+        p.addLine(to: CGPoint(x: r.midX, y: r.minY))
+        return p
+    }
+
+    func inset(by amount: CGFloat) -> PeriRoundedRect {
+        var s = self
+        s.insetAmount += amount
+        return s
     }
 }
 
