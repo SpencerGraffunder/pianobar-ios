@@ -16,7 +16,9 @@ import Foundation
 import UniformTypeIdentifiers
 
 /// Minimal AVPlayer wrapper with a small observable state.
-final class Player: ObservableObject {
+/// NSObject-derived so it can act as its prefetch URLSession's delegate
+/// (issue #75) — URLSession dispatches delegate callbacks via ObjC.
+final class Player: NSObject, ObservableObject {
     @Published private(set) var isPlaying = false
     /// Set when the current item fails to load/play; cleared on a new play.
     @Published private(set) var lastError: String?
@@ -48,17 +50,29 @@ final class Player: ObservableObject {
     private var prefetched: (remote: URL, local: URL)?
     /// Remote URL of the download currently in flight (nil if none).
     private var prefetchingURL: URL?
+    /// 0...1 download progress of the next-song prefetch, nil when no
+    /// prefetch is in flight. Drives the Next-button liquid fill
+    /// (issue #75); published at ~5 updates/s from the download delegate.
+    @Published private(set) var prefetchProgress: Double?
+    /// Uptime of the last progress publish (throttle, issue #75).
+    private var lastProgressPublish: Double = 0
     /// When the playing item came from a prefetched local file, its file
     /// URL plus the remote one — a failed open falls back to streaming
     /// (issue #49).
     private var prefetchFallback: (local: URL, remote: URL)?
     private var prefetchTask: URLSessionDownloadTask?
     /// Session for the prefetch download. Ephemeral: nothing should be
-    /// cached on disk beyond the single song file itself.
+    /// cached on disk beyond the single song file itself. Delegate-style
+    /// (issue #75): the didWriteData callbacks drive the Next-button
+    /// liquid fill. All delegate callbacks run on the main queue, so the
+    /// published progress needs no extra hop. URLSession retains its
+    /// delegate — fine here, AppModel owns exactly one Player for the
+    /// whole app lifetime.
     private lazy var prefetchSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: self,
+                          delegateQueue: .main)
     }()
 
     /// Directory for the prefetched song file (Caches — iOS may purge it,
@@ -83,18 +97,31 @@ final class Player: ObservableObject {
     /// Nil if no one is watching.
     var onPlaybackFailed: (() -> Void)?
 
-    init() {
+    override init() {
         // Restore the saved playback speed (Windows parity: playback_speed
         // in the config). Clamp in case the stored value is out of range.
+        // (Stored properties must be initialized before super.init().)
         let saved = UserDefaults.standard.object(forKey: Self.speedKey)
             as? Float ?? 1.0
         playbackSpeed = min(max(saved, Self.speedMin), Self.speedMax)
+        super.init()
         try? AVAudioSession.sharedInstance()
             .setCategory(.playback, mode: .default)
         try? AVAudioSession.sharedInstance().setActive(true)
         // Prefetched files are only useful within a session; drop any
         // leftovers from a previous launch.
         try? FileManager.default.removeItem(at: prefetchDir)
+        // Issue #75 screenshot hook: launching the app with
+        // `--demoPrefetchProgress 0.47` renders the Next tile's liquid
+        // fill at a fixed level with no real download in flight — used
+        // for simulator evidence without a Pandora login.
+        if let raw = UserDefaults.standard.object(
+                forKey: "demoPrefetchProgress"),
+           let level = Double("\(raw)".replacingOccurrences(of: "\"",
+                                                           with: "")),
+           (0...1).contains(level) {
+            prefetchProgress = level
+        }
     }
 
     deinit {
@@ -214,48 +241,25 @@ final class Player: ObservableObject {
         // Already have this song (downloaded or downloading) — nothing to do.
         guard prefetched?.remote != url, prefetchingURL != url else { return }
         cancelPrefetch()
-        let dir = prefetchDir
-        try? FileManager.default.createDirectory(at: dir,
+        try? FileManager.default.createDirectory(at: prefetchDir,
                                                 withIntermediateDirectories: true)
         prefetchingURL = url
-        let task = prefetchSession.downloadTask(with: url) {
-            [weak self] tempURL, response, error in
-            DispatchQueue.main.async {
-                guard let self, self.prefetchingURL == url else { return }
-                self.prefetchingURL = nil
-                self.prefetchTask = nil
-                guard error == nil, let tempURL else { return }
-                if let http = response as? HTTPURLResponse,
-                   http.statusCode != 200 {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    return
-                }
-                // The destination name must carry a media file extension:
-                // AVURLAsset picks the format from the extension for local
-                // files, and an extensionless name fails to open ("Cannot
-                // open", issue #49). Derive it from the remote URL, falling
-                // back to the response's content type; without either,
-                // skip the prefetch and let play(url:) stream instead.
-                guard let ext = Self.mediaExtension(
-                        for: url,
-                        mimeType: (response as? HTTPURLResponse)?.mimeType)
-                else {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    return
-                }
-                let dest = dir.appendingPathComponent(
-                    UUID().uuidString + "." + ext)
-                do {
-                    try FileManager.default.moveItem(at: tempURL, to: dest)
-                } catch {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    return
-                }
-                self.prefetched = (remote: url, local: dest)
-            }
-        }
+        lastProgressPublish = 0
+        prefetchProgress = 0   // issue #75: the fill renders at 0% up front
+        let task = prefetchSession.downloadTask(with: url)
         prefetchTask = task
         task.resume()
+    }
+
+    /// Publish next-song prefetch progress (issue #75), throttled to about
+    /// five UI updates a second; the final 100% always lands.
+    private func publishPrefetchProgress(_ raw: Double) {
+        let p = min(max(raw, 0), 1)
+        let now = ProcessInfo.processInfo.systemUptime
+        if p >= 1 || now - lastProgressPublish >= 0.2 {
+            lastProgressPublish = now
+            prefetchProgress = p
+        }
     }
 
     /// File extension for a prefetched download: the remote URL's own
@@ -275,11 +279,13 @@ final class Player: ObservableObject {
     }
 
     /// Drop the current prefetch (if any): cancel an in-flight download
-    /// and delete the downloaded file.
+    /// and delete the downloaded file. Also hides the Next-button liquid
+    /// fill (issue #75) — the overlay only exists while a download runs.
     func cancelPrefetch() {
         prefetchTask?.cancel()
         prefetchTask = nil
         prefetchingURL = nil
+        prefetchProgress = nil
         if let p = prefetched {
             try? FileManager.default.removeItem(at: p.local)
         }
@@ -295,6 +301,74 @@ final class Player: ObservableObject {
         else { return nil }
         prefetched = nil
         return p.local
+    }
+
+    // MARK: Prefetch download delegate (issue #75)
+    //
+    // Byte progress for the Next-button liquid fill: URLSession calls
+    // these on the main queue (the session's delegateQueue), so the
+    // published property needs no extra dispatch. A callback from a
+    // superseded/cancelled task fails its URL check and is ignored,
+    // matching the old completion handler's stale-result guard.
+
+    func urlSession(_ session: URLSession,
+                                downloadTask: URLSessionDownloadTask,
+                                didWriteData bytesWritten: Int64,
+                                totalBytesWritten: Int64,
+                                totalBytesExpectedToWrite: Int64) {
+        guard downloadTask.originalRequest?.url == prefetchingURL,
+              totalBytesExpectedToWrite > 0 else { return }
+        publishPrefetchProgress(Double(totalBytesWritten) /
+                                Double(totalBytesExpectedToWrite))
+    }
+
+    func urlSession(_ session: URLSession,
+                                downloadTask: URLSessionDownloadTask,
+                                didFinishDownloadingTo location: URL) {
+        // The temp file is deleted the moment this callback returns —
+        // the move below is the only chance to keep it.
+        guard let remote = downloadTask.originalRequest?.url,
+              remote == prefetchingURL else { return }
+        let http = downloadTask.response as? HTTPURLResponse
+        if let status = http?.statusCode, status != 200 {
+            try? FileManager.default.removeItem(at: location)
+            return
+        }
+        // The destination name must carry a media file extension:
+        // AVURLAsset picks the format from the extension for local
+        // files, and an extensionless name fails to open ("Cannot
+        // open", issue #49). Derive it from the remote URL, falling
+        // back to the response's content type; without either, skip
+        // the prefetch and let play(url:) stream instead.
+        guard let ext = Self.mediaExtension(for: remote,
+                                            mimeType: http?.mimeType)
+        else {
+            try? FileManager.default.removeItem(at: location)
+            return
+        }
+        let dest = prefetchDir.appendingPathComponent(
+            UUID().uuidString + "." + ext)
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+        } catch {
+            try? FileManager.default.removeItem(at: location)
+            return
+        }
+        prefetched = (remote: remote, local: dest)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                                didCompleteWithError error: Error?) {
+        guard let url = task.originalRequest?.url,
+              url == prefetchingURL else { return }
+        prefetchingURL = nil
+        prefetchTask = nil
+        prefetchProgress = nil   // download over — plain Next tile again
+        if error != nil, let p = prefetched, p.remote == url {
+            // Body arrived but the transfer ended badly — don't trust it.
+            try? FileManager.default.removeItem(at: p.local)
+            prefetched = nil
+        }
     }
 
     // MARK: Now Playing support
@@ -374,3 +448,8 @@ final class Player: ObservableObject {
         setVolume(0.8)
     }
 }
+
+// The URLSession prefetch delegate methods (issue #75) live in the class
+// above; the protocol conformance is declared here. NSObject inheritance
+// gives them the ObjC entry points URLSession dispatches through.
+extension Player: URLSessionDataDelegate {}
