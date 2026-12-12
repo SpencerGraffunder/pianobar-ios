@@ -202,18 +202,3 @@ jobs:
           # the one asset uploaded here.
           gh release view "$TAG"
 
-      - name: Mirror .ipa to iCloud Drive
-        continue-on-error: true
-        run: |
-          # This runner IS Spec's Mac, so a local copy into iCloud Drive IS
-          # the upload (bird syncs it to the account within seconds; no cron,
-          # no tokens). continue-on-error: a sync hiccup must never redden a
-          # build — the GitHub Release stays the canonical download.
-          DEST="$HOME/Library/Mobile Documents/com~apple~CloudDocs/IPAs"
-          mkdir -p "$DEST"
-          cp -f "$ASSET" "$DEST/$ASSET"
-          # Newest-only policy (2026-11-14, Spec standing rule): drop
-          # superseded pianobar builds (and legacy unversioned copies) from
-          # the shared collection folder — pianobar prefix only.
-          find "$DEST" -maxdepth 1 -type f \( -name 'pianobar*.ipa' -o -name 'pb.ipa' \) ! -name "$ASSET" -delete
-          ls -lh "$DEST"
