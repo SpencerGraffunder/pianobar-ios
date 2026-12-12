@@ -138,6 +138,13 @@ final class AppModel: ObservableObject, MediaSessionModel {
         playerCancellable = player.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        // Issue #75 screenshot hook: `--demoLoggedIn` shows the main
+        // screen (whose Next tile carries the demo prefetch level) so
+        // simulator evidence needs no Pandora credentials.
+        if UserDefaults.standard.bool(forKey: "demoLoggedIn") {
+            loggedIn = true
+            status = "Screenshot demo mode — not signed in."
+        }
         // When a song finishes playing naturally, fetch and start the next
         // one from the current station (issue #16). The callback fires on
         // the main thread; the model is main-actor isolated.
@@ -1712,18 +1719,34 @@ struct ContentView: View {
                     )
                     .disabled(model.isWorking)
                 } else {
+                    // Issue #75: the Next tile shows live next-song
+                    // prefetch progress (liquid fill + percent badge).
+                    // The overlay never moves the glyph or the label.
+                    let progress = c.id == "next"
+                        ? model.player.prefetchProgress : nil
                     Button(action: c.action) {
-                        VStack(spacing: 6) {
-                            Image(systemName: c.systemImage)
-                                .font(.system(size: 20, weight: .semibold))
-                            Text(c.title)
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
+                        ZStack(alignment: .topTrailing) {
+                            VStack(spacing: 6) {
+                                Image(systemName: c.systemImage)
+                                    .font(.system(size: 20, weight: .semibold))
+                                Text(c.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 62)
+                            if let p = progress {
+                                Text("\(Int((p * 100).rounded()))%")
+                                    .font(.system(size: 11, weight: .bold)
+                                        .monospacedDigit())
+                                    .foregroundStyle(.green)
+                                    .padding(.top, 6)
+                                    .padding(.trailing, 8)
+                            }
                         }
-                        .frame(maxWidth: .infinity, minHeight: 62)
                     }
-                    .buttonStyle(GridButtonStyle(role: c.role))
+                    .buttonStyle(GridButtonStyle(role: c.role,
+                                                 downloadProgress: progress))
                     .disabled(!c.enabled || model.isWorking)
                 }
             }
@@ -1853,17 +1876,33 @@ struct AddMusicSheet: View {
 
 private struct GridButtonStyle: ButtonStyle {
     let role: Control.Role
+    /// Next-song prefetch progress (issue #75): when non-nil the tile's
+    /// fill carries the liquid level behind the label. Nil = plain tile.
+    var downloadProgress: Double? = nil
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(foreground)
-            .background(background, in: RoundedRectangle(cornerRadius: 12))
+            .background {
+                // ZStack order = tile fill → liquid → (label above) →
+                // border. Attaching the liquid as a second `.background`
+                // would paint it *behind* the opaque tile fill (issue #75
+                // mockup gotcha C), so it rides inside this ZStack.
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12).fill(background)
+                    if let p = downloadProgress {
+                        LiquidProgressFill(level: p)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
                     .strokeBorder(border, lineWidth: 1)
             )
             .opacity(configuration.isPressed ? 0.6 : 1.0)
             .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.2), value: downloadProgress)
     }
 
     private var foreground: Color {
@@ -1891,6 +1930,36 @@ private struct GridButtonStyle: ButtonStyle {
         case .loved: return .red.opacity(0.5)
         case .normal: return Color(.separator).opacity(0.4)
         }
+    }
+}
+
+/// Issue #75 option C (liquid fill): a translucent green level rising
+/// from the tile's bottom behind the label, with a solid surface line.
+/// At 0% the line sits on the baseline, so the empty track is visible
+/// the moment a download starts. Overlay only — it never moves or
+/// resizes the glyph or the label.
+private struct LiquidProgressFill: View {
+    var level: Double   // 0...1
+
+    var body: some View {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Rectangle()
+                    .fill(Color.green.opacity(0.25))
+                    // min 2pt: at 0% that band is the bright baseline, so
+                    // the empty track is visible the moment a download
+                    // starts (issue #75 review requirement).
+                    .frame(height: max(geo.size.height
+                        * min(max(level, 0), 1), 2))
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(Color.green)
+                            .frame(height: 2)
+                    }
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
