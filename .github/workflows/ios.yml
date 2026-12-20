@@ -191,14 +191,21 @@ jobs:
           # has a few seconds' gap where 'ios-latest' briefly 404s — the
           # hub site's static ipa link still serves after the new release
           # lands; runner jobs serialize so pushes can't race each other.)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release delete "$TAG" --yes
+          # NB (2026-12-20): upstream-release-sync.yml leaves an 'upstream'
+          # remote in this runner's persistent workspace, and gh then
+          # resolves the repo to PromyLOPh — publishing died with
+          # HTTP 403 on /repos/PromyLOPh/pianobar/releases. Scrub the stale
+          # remote and pin every gh command to this repository.
+          git remote remove upstream 2>/dev/null || true
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --repo "$GITHUB_REPOSITORY"
           fi
           gh release create "$TAG" "$ASSET" \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "pianobar ${APP_VERSION} (${APP_BUILD})" \
             --notes "Build ${APP_BUILD} of ${APP_VERSION}. Version visible in LiveContainer = CFBundleShortVersionString ${APP_VERSION} (${APP_BUILD}). Unsigned .ipa — re-sign with Sideloadly / AltStore / an ad-hoc profile to install."
           # No stale-asset pruning needed: a recreated release holds only
           # the one asset uploaded here.
-          gh release view "$TAG"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY"
 
