@@ -1426,20 +1426,35 @@ struct ContentView: View {
 
     // MARK: Main (everything on one screen)
 
+    // Issue #82: the control grid used to live INSIDE the ScrollView below, so
+    // every tile was a UIScrollView subview. UIKit will not hand a touch to
+    // scrolled content until it has ruled out a drag (delaysContentTouches),
+    // which is exactly the report: tiles feel dead until scrolling settles,
+    // and a tap with a few pixels of travel becomes a scroll and is lost.
+    // The grid is therefore pinned BELOW the scroll view — no scroll view
+    // ancestor, so touches go straight to the buttons and fire immediately.
+    // Everything else keeps scrolling exactly as before (station bar, song
+    // card, position line, upcoming list, status text).
     private var mainView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                stationBar
-                currentSongCard
-                songMetaLine
-                controlGrid
-                if model.showUpcoming {
-                    upcomingList
+        VStack(spacing: 12) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    stationBar
+                    currentSongCard
+                    songMetaLine
+                    if model.showUpcoming {
+                        upcomingList
+                    }
+                    statusText
                 }
-                statusText
+                .padding(.vertical, 8)
             }
-            .padding(.vertical, 8)
-            .padding(.bottom, 32)
+            // The grid keeps its own height (fixedSize) so the ScrollView is
+            // the part that shrinks when space gets tight — the buttons are
+            // never scrolled, clipped or pushed off screen.
+            controlGrid
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 8)
         }
         .sheet(isPresented: $model.showAddSearch) {
             AddMusicSheet(model: model)
@@ -1637,6 +1652,13 @@ struct ContentView: View {
         return String(format: "%d:%02d", Int(t) / 60, Int(t) % 60)
     }
 
+    /// The button area: 5 rows × 3 tiles, 62 pt minimum per tile + 10 pt
+    /// spacing ≈ 350 pt tall. It is pinned outside the ScrollView (issue #82)
+    /// so it can never scroll away a tap, which also means it has to fit on
+    /// its own: on the smallest supported screen (375×667 → ~603 pt under the
+    /// nav bar) it takes ~58 % and the information above it scrolls; on an
+    /// iPhone 13 mini (375×812 → ~684 pt) content + grid ≈ 648 pt, so nothing
+    /// scrolls at all. No button scaling needed at the default text size.
     private var controlGrid: some View {
         let hasSong = model.currentSong != nil
         let hasStation = model.selectedStation != nil || model.isMixSelected
